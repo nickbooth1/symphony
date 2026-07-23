@@ -55,6 +55,18 @@ defmodule SymphonyElixir.Config do
 
   def max_concurrent_agents_for_state(_state_name), do: settings!().agent.max_concurrent_agents
 
+  @spec restart_agent_on_state_entry?(term(), term()) :: boolean()
+  def restart_agent_on_state_entry?(previous_state, next_state)
+      when is_binary(previous_state) and is_binary(next_state) do
+    previous_state = Schema.normalize_issue_state(previous_state)
+    next_state = Schema.normalize_issue_state(next_state)
+
+    previous_state != next_state and
+      next_state in settings!().agent.restart_on_state_entry
+  end
+
+  def restart_agent_on_state_entry?(_previous_state, _next_state), do: false
+
   @spec codex_turn_sandbox_policy(Path.t() | nil) :: map()
   def codex_turn_sandbox_policy(workspace \\ nil) do
     case Schema.resolve_runtime_turn_sandbox_policy(settings!(), workspace) do

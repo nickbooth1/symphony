@@ -366,41 +366,97 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
+    absolute_timeout_ms = Config.settings!().codex.absolute_turn_timeout_ms
+    absolute_deadline_ms = absolute_deadline_ms(absolute_timeout_ms)
+
     receive_loop(
       port,
       on_message,
       Config.settings!().codex.turn_timeout_ms,
+      absolute_deadline_ms,
       "",
       tool_executor,
       auto_approve_requests
     )
   end
 
-  defp receive_loop(port, on_message, timeout_ms, pending_line, tool_executor, auto_approve_requests) do
-    receive do
-      {^port, {:data, {:eol, chunk}}} ->
-        complete_line = pending_line <> to_string(chunk)
-        handle_incoming(port, on_message, complete_line, timeout_ms, tool_executor, auto_approve_requests)
+  defp receive_loop(
+         port,
+         on_message,
+         timeout_ms,
+         absolute_deadline_ms,
+         pending_line,
+         tool_executor,
+         auto_approve_requests
+       ) do
+    receive_timeout_ms = receive_timeout_ms(timeout_ms, absolute_deadline_ms)
 
-      {^port, {:data, {:noeol, chunk}}} ->
-        receive_loop(
-          port,
-          on_message,
-          timeout_ms,
-          pending_line <> to_string(chunk),
-          tool_executor,
-          auto_approve_requests
-        )
+    if receive_timeout_ms == 0 do
+      {:error, :absolute_turn_timeout}
+    else
+      receive do
+        {^port, {:data, {:eol, chunk}}} ->
+          complete_line = pending_line <> to_string(chunk)
 
-      {^port, {:exit_status, status}} ->
-        {:error, {:port_exit, status}}
-    after
-      timeout_ms ->
-        {:error, :turn_timeout}
+          handle_incoming(
+            port,
+            on_message,
+            complete_line,
+            timeout_ms,
+            absolute_deadline_ms,
+            tool_executor,
+            auto_approve_requests
+          )
+
+        {^port, {:data, {:noeol, chunk}}} ->
+          receive_loop(
+            port,
+            on_message,
+            timeout_ms,
+            absolute_deadline_ms,
+            pending_line <> to_string(chunk),
+            tool_executor,
+            auto_approve_requests
+          )
+
+        {^port, {:exit_status, status}} ->
+          {:error, {:port_exit, status}}
+      after
+        receive_timeout_ms ->
+          if absolute_timeout_reached?(absolute_deadline_ms) do
+            {:error, :absolute_turn_timeout}
+          else
+            {:error, :turn_timeout}
+          end
+      end
     end
   end
 
-  defp handle_incoming(port, on_message, data, timeout_ms, tool_executor, auto_approve_requests) do
+  defp absolute_deadline_ms(timeout_ms) when is_integer(timeout_ms) and timeout_ms > 0,
+    do: System.monotonic_time(:millisecond) + timeout_ms
+
+  defp absolute_deadline_ms(_timeout_ms), do: nil
+
+  defp receive_timeout_ms(silence_timeout_ms, nil), do: silence_timeout_ms
+
+  defp receive_timeout_ms(silence_timeout_ms, absolute_deadline_ms) do
+    min(silence_timeout_ms, max(absolute_deadline_ms - System.monotonic_time(:millisecond), 0))
+  end
+
+  defp absolute_timeout_reached?(nil), do: false
+
+  defp absolute_timeout_reached?(absolute_deadline_ms),
+    do: System.monotonic_time(:millisecond) >= absolute_deadline_ms
+
+  defp handle_incoming(
+         port,
+         on_message,
+         data,
+         timeout_ms,
+         absolute_deadline_ms,
+         tool_executor,
+         auto_approve_requests
+       ) do
     payload_string = to_string(data)
 
     case Jason.decode(payload_string) do
@@ -441,6 +497,7 @@ defmodule SymphonyElixir.Codex.AppServer do
           payload_string,
           method,
           timeout_ms,
+          absolute_deadline_ms,
           tool_executor,
           auto_approve_requests
         )
@@ -456,7 +513,15 @@ defmodule SymphonyElixir.Codex.AppServer do
           metadata_from_message(port, payload)
         )
 
-        receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+        receive_loop(
+          port,
+          on_message,
+          timeout_ms,
+          absolute_deadline_ms,
+          "",
+          tool_executor,
+          auto_approve_requests
+        )
 
       {:error, _reason} ->
         log_non_json_stream_line(payload_string, "turn stream")
@@ -473,7 +538,15 @@ defmodule SymphonyElixir.Codex.AppServer do
           )
         end
 
-        receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+        receive_loop(
+          port,
+          on_message,
+          timeout_ms,
+          absolute_deadline_ms,
+          "",
+          tool_executor,
+          auto_approve_requests
+        )
     end
   end
 
@@ -497,6 +570,7 @@ defmodule SymphonyElixir.Codex.AppServer do
          payload_string,
          method,
          timeout_ms,
+         absolute_deadline_ms,
          tool_executor,
          auto_approve_requests
        ) do
@@ -523,7 +597,15 @@ defmodule SymphonyElixir.Codex.AppServer do
         {:error, {:turn_input_required, payload}}
 
       :approved ->
-        receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+        receive_loop(
+          port,
+          on_message,
+          timeout_ms,
+          absolute_deadline_ms,
+          "",
+          tool_executor,
+          auto_approve_requests
+        )
 
       :approval_required ->
         emit_message(
@@ -557,7 +639,16 @@ defmodule SymphonyElixir.Codex.AppServer do
           )
 
           Logger.debug("Codex notification: #{inspect(method)}")
-          receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
+
+          receive_loop(
+            port,
+            on_message,
+            timeout_ms,
+            absolute_deadline_ms,
+            "",
+            tool_executor,
+            auto_approve_requests
+          )
         end
     end
   end

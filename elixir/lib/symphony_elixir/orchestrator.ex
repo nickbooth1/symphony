@@ -431,7 +431,7 @@ defmodule SymphonyElixir.Orchestrator do
         terminate_running_issue(state, issue.id, false)
 
       active_issue_state?(issue.state, active_states) ->
-        refresh_running_issue_state(state, issue)
+        reconcile_active_issue_state(state, issue)
 
       true ->
         Logger.info("Issue moved to non-active state: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
@@ -441,6 +441,22 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_issue_state(_issue, state, _active_states, _terminal_states), do: state
+
+  defp reconcile_active_issue_state(%State{} = state, %Issue{} = issue) do
+    case Map.get(state.running, issue.id) do
+      %{issue: %Issue{state: previous_state}} ->
+        if Config.restart_agent_on_state_entry?(previous_state, issue.state) do
+          Logger.info("Issue entered restart state: #{issue_context(issue)} from=#{previous_state} to=#{issue.state}; restarting active agent")
+
+          terminate_running_issue(state, issue.id, false)
+        else
+          refresh_running_issue_state(state, issue)
+        end
+
+      _ ->
+        state
+    end
+  end
 
   defp reconcile_blocked_issue_states([], state, _active_states, _terminal_states), do: state
 
