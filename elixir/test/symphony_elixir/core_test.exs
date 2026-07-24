@@ -800,6 +800,109 @@ defmodule SymphonyElixir.CoreTest do
     assert updated_entry.issue.state == "In Progress"
   end
 
+  test "reconcile restarts a running issue when it enters a configured active state" do
+    write_workflow_file!(
+      Workflow.workflow_file_path(),
+      tracker_active_states: ["Todo", "In Progress", "Rework"],
+      restart_on_state_entry: ["Rework"]
+    )
+
+    issue_id = "issue-rework"
+
+    agent_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    state = %Orchestrator.State{
+      running: %{
+        issue_id => %{
+          pid: agent_pid,
+          ref: nil,
+          identifier: "MT-558",
+          issue: %Issue{
+            id: issue_id,
+            identifier: "MT-558",
+            state: "PR Ready",
+            dispatchable: true
+          },
+          started_at: DateTime.utc_now(),
+          last_codex_timestamp: DateTime.utc_now(),
+          last_codex_event: :item_output_delta
+        }
+      },
+      claimed: MapSet.new([issue_id]),
+      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{}
+    }
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "MT-558",
+      state: "Rework",
+      title: "Rework requires a fresh turn",
+      labels: [],
+      dispatchable: true
+    }
+
+    updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+    refute Map.has_key?(updated_state.running, issue_id)
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    refute Process.alive?(agent_pid)
+  end
+
+  test "reconcile keeps the replacement worker when the configured restart state is unchanged" do
+    write_workflow_file!(
+      Workflow.workflow_file_path(),
+      tracker_active_states: ["Todo", "Rework"],
+      restart_on_state_entry: ["Rework"]
+    )
+
+    issue_id = "issue-rework-replacement"
+
+    agent_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    running_issue = %Issue{
+      id: issue_id,
+      identifier: "MT-559",
+      state: "Rework",
+      title: "Replacement worker",
+      labels: [],
+      dispatchable: true
+    }
+
+    state = %Orchestrator.State{
+      running: %{
+        issue_id => %{
+          pid: agent_pid,
+          ref: nil,
+          identifier: "MT-559",
+          issue: running_issue,
+          started_at: DateTime.utc_now()
+        }
+      },
+      claimed: MapSet.new([issue_id]),
+      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{}
+    }
+
+    updated_state = Orchestrator.reconcile_issue_states_for_test([running_issue], state)
+
+    assert Map.has_key?(updated_state.running, issue_id)
+    assert MapSet.member?(updated_state.claimed, issue_id)
+    assert Process.alive?(agent_pid)
+
+    Process.exit(agent_pid, :kill)
+  end
+
   test "reconcile stops running issue when it is reassigned away from this worker" do
     issue_id = "issue-reassigned"
 

@@ -153,6 +153,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:max_turns, :integer, default: 20)
       field(:max_retry_backoff_ms, :integer, default: 300_000)
       field(:max_concurrent_agents_by_state, :map, default: %{})
+      field(:restart_on_state_entry, {:array, :string}, default: [])
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
@@ -160,13 +161,25 @@ defmodule SymphonyElixir.Config.Schema do
       schema
       |> cast(
         attrs,
-        [:max_concurrent_agents, :max_turns, :max_retry_backoff_ms, :max_concurrent_agents_by_state],
+        [
+          :max_concurrent_agents,
+          :max_turns,
+          :max_retry_backoff_ms,
+          :max_concurrent_agents_by_state,
+          :restart_on_state_entry
+        ],
         empty_values: []
       )
       |> validate_number(:max_concurrent_agents, greater_than: 0)
       |> validate_number(:max_turns, greater_than: 0)
       |> validate_number(:max_retry_backoff_ms, greater_than: 0)
       |> update_change(:max_concurrent_agents_by_state, &Schema.normalize_state_limits/1)
+      |> update_change(:restart_on_state_entry, fn states ->
+        states
+        |> Enum.map(&Schema.normalize_issue_state/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.uniq()
+      end)
       |> Schema.validate_state_limits(:max_concurrent_agents_by_state)
     end
   end
@@ -193,6 +206,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:thread_sandbox, :string, default: "workspace-write")
       field(:turn_sandbox_policy, :map)
       field(:turn_timeout_ms, :integer, default: 3_600_000)
+      field(:absolute_turn_timeout_ms, :integer, default: 0)
       field(:read_timeout_ms, :integer, default: 5_000)
       field(:stall_timeout_ms, :integer, default: 300_000)
     end
@@ -208,6 +222,7 @@ defmodule SymphonyElixir.Config.Schema do
           :thread_sandbox,
           :turn_sandbox_policy,
           :turn_timeout_ms,
+          :absolute_turn_timeout_ms,
           :read_timeout_ms,
           :stall_timeout_ms
         ],
@@ -222,6 +237,7 @@ defmodule SymphonyElixir.Config.Schema do
         end
       end)
       |> validate_number(:turn_timeout_ms, greater_than: 0)
+      |> validate_number(:absolute_turn_timeout_ms, greater_than_or_equal_to: 0)
       |> validate_number(:read_timeout_ms, greater_than: 0)
       |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
     end
