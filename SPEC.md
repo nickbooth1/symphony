@@ -256,8 +256,12 @@ Fields:
 - `last_codex_timestamp` (timestamp or null)
 - `last_codex_message` (summarized payload)
 - `codex_input_tokens` (integer)
+- `codex_cached_input_tokens` (integer)
+- `codex_uncached_input_tokens` (integer)
 - `codex_output_tokens` (integer)
+- `codex_reasoning_output_tokens` (integer)
 - `codex_total_tokens` (integer)
+- `codex_tool_output_bytes` (integer)
 - `last_reported_input_tokens` (integer)
 - `last_reported_output_tokens` (integer)
 - `last_reported_total_tokens` (integer)
@@ -290,6 +294,8 @@ Fields:
 - `retry_attempts` (map `issue_id -> RetryEntry`)
 - `completed` (set of issue IDs; bookkeeping only, not dispatch gating)
 - `codex_totals` (aggregate tokens + runtime seconds)
+- `codex_issue_totals` (map of issue identifier to aggregate tokens, sessions, tool-output bytes
+  and runtime seconds)
 - `codex_rate_limits` (latest rate-limit snapshot from agent events)
 
 ### 4.2 Stable Identifiers and Normalization Rules
@@ -452,6 +458,10 @@ Fields:
   - Default: `20`
   - Limits the number of coding-agent turns within one worker session.
   - Invalid values fail configuration validation.
+- `max_turns_by_state` (map `state_name -> positive integer`)
+  - Default: empty map.
+  - Replaces `max_turns` for workers that start in a matching normalized state.
+  - Invalid entries fail configuration validation.
 - `max_retry_backoff_ms` (integer)
   - Default: `300000` (5 minutes)
   - Changes SHOULD be re-applied at runtime and affect future retry scheduling.
@@ -459,6 +469,10 @@ Fields:
   - Default: empty map.
   - State keys are normalized (`trim + lowercase`) for lookup.
   - Invalid entries (non-positive or non-numeric) are ignored.
+- `retry_on_normal_exit` (boolean)
+  - Default: `true`.
+  - When `false`, a normal worker exit releases the claim and records the current tracker
+    checkpoint. The issue is not dispatched again until that checkpoint changes.
 
 #### 5.3.6 `codex` (object)
 
@@ -622,8 +636,10 @@ not require recognizing or validating extension fields unless that extension is 
 - `hooks.timeout_ms`: integer, default `60000`
 - `agent.max_concurrent_agents`: integer, default `10`
 - `agent.max_turns`: integer, default `20`
+- `agent.max_turns_by_state`: map of positive integers, default `{}`
 - `agent.max_retry_backoff_ms`: integer, default `300000` (5m)
 - `agent.max_concurrent_agents_by_state`: map of positive integers, default `{}`
+- `agent.retry_on_normal_exit`: boolean, default `true`
 - `codex.command`: shell command string, default `codex app-server`
 - `codex.approval_policy`: Codex `AskForApproval` value, default implementation-defined
 - `codex.thread_sandbox`: Codex `SandboxMode` value, default implementation-defined
@@ -669,9 +685,9 @@ Important nuance:
 - The first turn SHOULD use the full rendered task prompt.
 - Continuation turns SHOULD send only continuation guidance to the existing thread, not resend the
   original task prompt that is already present in thread history.
-- Once the worker exits normally, the orchestrator still schedules a short continuation retry
-  (about 1 second) so it can re-check whether the issue remains active and needs another worker
-  session.
+- Once the worker exits normally, the orchestrator schedules a short continuation retry (about
+  1 second) by default. A workflow may disable that retry and require the tracker checkpoint to
+  change before another worker session is eligible.
 
 ### 7.2 Run Attempt Lifecycle
 
@@ -1397,9 +1413,15 @@ SHOULD return:
 - session and retry rows SHOULD include the tracker-provided issue URL when available
 - `codex_totals`
   - `input_tokens`
+  - `cached_input_tokens`
+  - `uncached_input_tokens`
   - `output_tokens`
+  - `reasoning_output_tokens`
   - `total_tokens`
+  - `sessions`
+  - `tool_output_bytes`
   - `seconds_running` (aggregate runtime seconds as of snapshot time, including active sessions)
+- `issue_token_totals` with the same counters grouped by issue identifier
 - `rate_limits` (latest coding-agent rate limit payload, if available)
 
 RECOMMENDED snapshot error modes:
@@ -1424,12 +1446,14 @@ Token accounting rules:
   - `thread/tokenUsage/updated` payloads
   - `total_token_usage` within token-count wrapper events
 - Ignore delta-style payloads such as `last_token_usage` for dashboard/API totals.
-- Extract input/output/total token counts leniently from common field names within the selected
-  payload.
+- Extract input/cached-input/output/reasoning-output/total token counts leniently from common field
+  names within the selected payload.
 - For absolute totals, track deltas relative to last reported totals to avoid double-counting.
+- Count tool-output delta bytes separately from model tokens so excessively verbose commands can be
+  identified without estimating their tokenizer cost.
 - Do not treat generic `usage` maps as cumulative totals unless the event type defines them that
   way.
-- Accumulate aggregate totals in orchestrator state.
+- Accumulate aggregate and per-issue totals in orchestrator state.
 
 Runtime accounting:
 

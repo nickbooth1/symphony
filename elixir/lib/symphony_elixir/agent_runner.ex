@@ -86,7 +86,7 @@ defmodule SymphonyElixir.AgentRunner do
   defp send_worker_runtime_info(_recipient, _issue, _worker_host, _workspace), do: :ok
 
   defp run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host) do
-    max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
+    max_turns = Keyword.get(opts, :max_turns, Config.max_turns_for_state(issue.state))
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
 
     with {:ok, session} <- AppServer.start_session(workspace, worker_host: worker_host) do
@@ -112,6 +112,7 @@ defmodule SymphonyElixir.AgentRunner do
 
       case continue_with_issue?(issue, issue_state_fetcher) do
         {:continue, refreshed_issue} when turn_number < max_turns ->
+          send_worker_checkpoint(codex_update_recipient, refreshed_issue)
           Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
 
           do_run_codex_turns(
@@ -126,11 +127,13 @@ defmodule SymphonyElixir.AgentRunner do
           )
 
         {:continue, refreshed_issue} ->
+          send_worker_checkpoint(codex_update_recipient, refreshed_issue)
           Logger.info("Reached agent.max_turns for #{issue_context(refreshed_issue)} with issue still active; returning control to orchestrator")
 
           :ok
 
-        {:done, _refreshed_issue} ->
+        {:done, refreshed_issue} ->
+          send_worker_checkpoint(codex_update_recipient, refreshed_issue)
           :ok
 
         {:error, reason} ->
@@ -171,6 +174,14 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp continue_with_issue?(issue, _issue_state_fetcher), do: {:done, issue}
+
+  defp send_worker_checkpoint(recipient, %Issue{id: issue_id} = issue)
+       when is_binary(issue_id) and is_pid(recipient) do
+    send(recipient, {:worker_issue_checkpoint, issue_id, issue})
+    :ok
+  end
+
+  defp send_worker_checkpoint(_recipient, _issue), do: :ok
 
   defp active_issue_state?(state_name) when is_binary(state_name) do
     normalized_state = normalize_issue_state(state_name)

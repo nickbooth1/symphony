@@ -18,6 +18,8 @@ defmodule SymphonyElixir.CoreTest do
     assert config.tracker.terminal_states == ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
     assert config.tracker.assignee == nil
     assert config.agent.max_turns == 20
+    assert config.agent.max_turns_by_state == %{}
+    assert config.agent.retry_on_normal_exit == true
 
     write_workflow_file!(Workflow.workflow_file_path(), poll_interval_ms: "invalid")
 
@@ -33,6 +35,21 @@ defmodule SymphonyElixir.CoreTest do
 
     write_workflow_file!(Workflow.workflow_file_path(), max_turns: 5)
     assert Config.settings!().agent.max_turns == 5
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      max_turns: 5,
+      max_turns_by_state: %{"Review" => 1, "Agent Running" => 3},
+      retry_on_normal_exit: false
+    )
+
+    assert Config.max_turns_for_state(" review ") == 1
+    assert Config.max_turns_for_state("AGENT RUNNING") == 3
+    assert Config.max_turns_for_state("Other") == 5
+    assert Config.settings!().agent.retry_on_normal_exit == false
+
+    write_workflow_file!(Workflow.workflow_file_path(), max_turns_by_state: %{"Review" => 0})
+    assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
+    assert message =~ "agent.max_turns_by_state"
 
     write_workflow_file!(Workflow.workflow_file_path(), tracker_active_states: "Todo,  Review,")
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
@@ -1160,6 +1177,72 @@ defmodule SymphonyElixir.CoreTest do
     assert %{attempt: 1, due_at_ms: due_at_ms} = state.retry_attempts[issue_id]
     assert is_integer(due_at_ms)
     assert_due_in_range(due_at_ms, 500, 1_100)
+  end
+
+  test "normal worker exit can wait for a changed tracker checkpoint instead of hot-looping" do
+    write_workflow_file!(Workflow.workflow_file_path(), retry_on_normal_exit: false)
+
+    issue_id = "issue-checkpoint"
+    ref = make_ref()
+    updated_at = DateTime.from_naive!(~N[2026-07-24 10:00:00], "Etc/UTC")
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "MT-568",
+      title: "Wait for a real checkpoint change",
+      state: "In Progress",
+      labels: [],
+      dispatchable: true,
+      updated_at: updated_at
+    }
+
+    orchestrator_name = Module.concat(__MODULE__, :CheckpointOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid) do
+        Process.exit(pid, :normal)
+      end
+    end)
+
+    initial_state = :sys.get_state(pid)
+
+    running_entry = %{
+      pid: self(),
+      ref: ref,
+      identifier: issue.identifier,
+      issue: issue,
+      dispatch_checkpoint: %{
+        state: "in progress",
+        updated_at: issue.updated_at,
+        branch_name: issue.branch_name,
+        labels: []
+      },
+      started_at: DateTime.utc_now()
+    }
+
+    :sys.replace_state(pid, fn _ ->
+      initial_state
+      |> Map.put(:running, %{issue_id => running_entry})
+      |> Map.put(:claimed, MapSet.new([issue_id]))
+      |> Map.put(:retry_attempts, %{})
+    end)
+
+    changed_issue = %{
+      issue
+      | updated_at: DateTime.add(updated_at, 1, :second)
+    }
+
+    send(pid, {:worker_issue_checkpoint, issue_id, changed_issue})
+    send(pid, {:DOWN, ref, :process, self(), :normal})
+    Process.sleep(50)
+    state = :sys.get_state(pid)
+
+    refute Map.has_key?(state.running, issue_id)
+    refute MapSet.member?(state.claimed, issue_id)
+    assert state.retry_attempts == %{}
+    refute Orchestrator.should_dispatch_issue_for_test(issue, state)
+    assert Orchestrator.should_dispatch_issue_for_test(changed_issue, state)
   end
 
   test "abnormal worker exit increments retry attempt progressively" do

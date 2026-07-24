@@ -151,9 +151,11 @@ defmodule SymphonyElixir.Config.Schema do
     embedded_schema do
       field(:max_concurrent_agents, :integer, default: 10)
       field(:max_turns, :integer, default: 20)
+      field(:max_turns_by_state, :map, default: %{})
       field(:max_retry_backoff_ms, :integer, default: 300_000)
       field(:max_concurrent_agents_by_state, :map, default: %{})
       field(:restart_on_state_entry, {:array, :string}, default: [])
+      field(:retry_on_normal_exit, :boolean, default: true)
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
@@ -164,9 +166,11 @@ defmodule SymphonyElixir.Config.Schema do
         [
           :max_concurrent_agents,
           :max_turns,
+          :max_turns_by_state,
           :max_retry_backoff_ms,
           :max_concurrent_agents_by_state,
-          :restart_on_state_entry
+          :restart_on_state_entry,
+          :retry_on_normal_exit
         ],
         empty_values: []
       )
@@ -174,6 +178,7 @@ defmodule SymphonyElixir.Config.Schema do
       |> validate_number(:max_turns, greater_than: 0)
       |> validate_number(:max_retry_backoff_ms, greater_than: 0)
       |> update_change(:max_concurrent_agents_by_state, &Schema.normalize_state_limits/1)
+      |> update_change(:max_turns_by_state, &Schema.normalize_state_limits/1)
       |> update_change(:restart_on_state_entry, fn states ->
         states
         |> Enum.map(&Schema.normalize_issue_state/1)
@@ -181,6 +186,7 @@ defmodule SymphonyElixir.Config.Schema do
         |> Enum.uniq()
       end)
       |> Schema.validate_state_limits(:max_concurrent_agents_by_state)
+      |> Schema.validate_state_limits(:max_turns_by_state)
     end
   end
 

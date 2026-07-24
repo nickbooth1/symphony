@@ -16,8 +16,13 @@ defmodule SymphonyElixir.Orchestrator do
   @poll_transition_render_delay_ms 20
   @empty_codex_totals %{
     input_tokens: 0,
+    cached_input_tokens: 0,
+    uncached_input_tokens: 0,
     output_tokens: 0,
+    reasoning_output_tokens: 0,
     total_tokens: 0,
+    sessions: 0,
+    tool_output_bytes: 0,
     seconds_running: 0
   }
 
@@ -36,10 +41,12 @@ defmodule SymphonyElixir.Orchestrator do
       task_supervisor: SymphonyElixir.TaskSupervisor,
       running: %{},
       completed: MapSet.new(),
+      completed_checkpoints: %{},
       claimed: MapSet.new(),
       blocked: %{},
       retry_attempts: %{},
       codex_totals: nil,
+      codex_issue_totals: %{},
       codex_rate_limits: nil
     ]
   end
@@ -165,6 +172,22 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   def handle_info(
+        {:worker_issue_checkpoint, issue_id, %Issue{} = issue},
+        %{running: running} = state
+      )
+      when is_binary(issue_id) do
+    case Map.get(running, issue_id) do
+      nil ->
+        {:noreply, state}
+
+      running_entry ->
+        updated_running_entry = Map.put(running_entry, :issue, issue)
+        notify_dashboard()
+        {:noreply, %{state | running: Map.put(running, issue_id, updated_running_entry)}}
+    end
+  end
+
+  def handle_info(
         {:codex_worker_update, issue_id, %{event: _, timestamp: _} = update},
         %{running: running} = state
       ) do
@@ -178,6 +201,7 @@ defmodule SymphonyElixir.Orchestrator do
         state =
           state
           |> apply_codex_token_delta(token_delta)
+          |> apply_codex_issue_token_delta(running_entry, token_delta)
           |> apply_codex_rate_limits(update)
 
         notify_dashboard()
@@ -209,17 +233,25 @@ defmodule SymphonyElixir.Orchestrator do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, :normal)
     else
-      Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+      completed_checkpoint =
+        Map.get(running_entry, :dispatch_checkpoint, issue_checkpoint(running_entry.issue))
 
-      state
-      |> complete_issue(issue_id)
-      |> schedule_issue_retry(issue_id, 1, %{
-        identifier: running_entry.identifier,
-        issue_url: running_entry.issue.url,
-        delay_type: :continuation,
-        worker_host: Map.get(running_entry, :worker_host),
-        workspace_path: Map.get(running_entry, :workspace_path)
-      })
+      state = complete_issue(state, issue_id, completed_checkpoint)
+
+      if Config.settings!().agent.retry_on_normal_exit do
+        Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
+
+        schedule_issue_retry(state, issue_id, 1, %{
+          identifier: running_entry.identifier,
+          issue_url: running_entry.issue.url,
+          delay_type: :continuation,
+          worker_host: Map.get(running_entry, :worker_host),
+          workspace_path: Map.get(running_entry, :workspace_path)
+        })
+      else
+        Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; awaiting a tracker checkpoint change before redispatch")
+        release_issue_claim(state, issue_id)
+      end
     end
   end
 
@@ -831,11 +863,17 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp should_dispatch_issue?(
          %Issue{} = issue,
-         %State{running: running, claimed: claimed, blocked: blocked} = state,
+         %State{
+           running: running,
+           claimed: claimed,
+           blocked: blocked,
+           completed_checkpoints: completed_checkpoints
+         } = state,
          active_states,
          terminal_states
        ) do
     candidate_issue?(issue, active_states, terminal_states) and
+      !completed_checkpoint_matches?(completed_checkpoints, issue) and
       !MapSet.member?(claimed, issue.id) and
       !Map.has_key?(running, issue.id) and
       !Map.has_key?(blocked, issue.id) and
@@ -981,6 +1019,7 @@ defmodule SymphonyElixir.Orchestrator do
             ref: ref,
             identifier: issue.identifier,
             issue: issue,
+            dispatch_checkpoint: issue_checkpoint(issue),
             worker_host: worker_host,
             workspace_path: nil,
             session_id: nil,
@@ -989,10 +1028,15 @@ defmodule SymphonyElixir.Orchestrator do
             last_codex_event: nil,
             codex_app_server_pid: nil,
             codex_input_tokens: 0,
+            codex_cached_input_tokens: 0,
             codex_output_tokens: 0,
+            codex_reasoning_output_tokens: 0,
             codex_total_tokens: 0,
+            codex_tool_output_bytes: 0,
             codex_last_reported_input_tokens: 0,
+            codex_last_reported_cached_input_tokens: 0,
             codex_last_reported_output_tokens: 0,
+            codex_last_reported_reasoning_output_tokens: 0,
             codex_last_reported_total_tokens: 0,
             turn_count: 0,
             retry_attempt: normalize_retry_attempt(attempt),
@@ -1039,11 +1083,28 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp revalidate_issue_for_dispatch(issue, _issue_fetcher, _terminal_states), do: {:ok, issue}
 
-  defp complete_issue(%State{} = state, issue_id) do
+  defp complete_issue(%State{} = state, issue_id, checkpoint) when is_map(checkpoint) do
     %{
       state
       | completed: MapSet.put(state.completed, issue_id),
+        completed_checkpoints: Map.put(state.completed_checkpoints, issue_id, checkpoint),
         retry_attempts: Map.delete(state.retry_attempts, issue_id)
+    }
+  end
+
+  defp completed_checkpoint_matches?(completed_checkpoints, %Issue{id: issue_id} = issue)
+       when is_map(completed_checkpoints) and is_binary(issue_id) do
+    Map.get(completed_checkpoints, issue_id) == issue_checkpoint(issue)
+  end
+
+  defp completed_checkpoint_matches?(_completed_checkpoints, _issue), do: false
+
+  defp issue_checkpoint(%Issue{} = issue) do
+    %{
+      state: normalize_issue_state(issue.state),
+      updated_at: issue.updated_at,
+      branch_name: issue.branch_name,
+      labels: issue.labels |> Enum.map(&String.downcase/1) |> Enum.sort()
     }
   end
 
@@ -1440,8 +1501,12 @@ defmodule SymphonyElixir.Orchestrator do
           session_id: metadata.session_id,
           codex_app_server_pid: metadata.codex_app_server_pid,
           codex_input_tokens: metadata.codex_input_tokens,
+          codex_cached_input_tokens: Map.get(metadata, :codex_cached_input_tokens, 0),
+          codex_uncached_input_tokens: max(metadata.codex_input_tokens - Map.get(metadata, :codex_cached_input_tokens, 0), 0),
           codex_output_tokens: metadata.codex_output_tokens,
+          codex_reasoning_output_tokens: Map.get(metadata, :codex_reasoning_output_tokens, 0),
           codex_total_tokens: metadata.codex_total_tokens,
+          codex_tool_output_bytes: Map.get(metadata, :codex_tool_output_bytes, 0),
           turn_count: Map.get(metadata, :turn_count, 0),
           started_at: metadata.started_at,
           last_codex_timestamp: metadata.last_codex_timestamp,
@@ -1491,6 +1556,10 @@ defmodule SymphonyElixir.Orchestrator do
        retrying: retrying,
        blocked: blocked,
        codex_totals: state.codex_totals,
+       issue_token_totals:
+         state.codex_issue_totals
+         |> Map.values()
+         |> Enum.sort_by(& &1.issue_identifier),
        rate_limits: Map.get(state, :codex_rate_limits),
        polling: %{
          checking?: state.poll_check_in_progress == true,
@@ -1524,13 +1593,37 @@ defmodule SymphonyElixir.Orchestrator do
   defp integrate_codex_update(running_entry, %{event: event, timestamp: timestamp} = update) do
     token_delta = extract_token_delta(running_entry, update)
     codex_input_tokens = Map.get(running_entry, :codex_input_tokens, 0)
+    codex_cached_input_tokens = Map.get(running_entry, :codex_cached_input_tokens, 0)
     codex_output_tokens = Map.get(running_entry, :codex_output_tokens, 0)
+    codex_reasoning_output_tokens = Map.get(running_entry, :codex_reasoning_output_tokens, 0)
     codex_total_tokens = Map.get(running_entry, :codex_total_tokens, 0)
+    codex_tool_output_bytes = Map.get(running_entry, :codex_tool_output_bytes, 0)
     codex_app_server_pid = Map.get(running_entry, :codex_app_server_pid)
     last_reported_input = Map.get(running_entry, :codex_last_reported_input_tokens, 0)
+
+    last_reported_cached_input =
+      Map.get(running_entry, :codex_last_reported_cached_input_tokens, 0)
+
     last_reported_output = Map.get(running_entry, :codex_last_reported_output_tokens, 0)
+
+    last_reported_reasoning_output =
+      Map.get(running_entry, :codex_last_reported_reasoning_output_tokens, 0)
+
     last_reported_total = Map.get(running_entry, :codex_last_reported_total_tokens, 0)
+    next_last_reported_cached_input = max(last_reported_cached_input, token_delta.cached_input_reported)
+
+    next_last_reported_reasoning_output =
+      max(last_reported_reasoning_output, token_delta.reasoning_output_reported)
+
     turn_count = Map.get(running_entry, :turn_count, 0)
+    next_turn_count = turn_count_for_update(turn_count, running_entry.session_id, update)
+    tool_output_bytes = extract_tool_output_bytes(update)
+
+    token_delta =
+      Map.merge(token_delta, %{
+        sessions: max(next_turn_count - turn_count, 0),
+        tool_output_bytes: tool_output_bytes
+      })
 
     {
       Map.merge(running_entry, %{
@@ -1540,12 +1633,17 @@ defmodule SymphonyElixir.Orchestrator do
         last_codex_event: event,
         codex_app_server_pid: codex_app_server_pid_for_update(codex_app_server_pid, update),
         codex_input_tokens: codex_input_tokens + token_delta.input_tokens,
+        codex_cached_input_tokens: codex_cached_input_tokens + token_delta.cached_input_tokens,
         codex_output_tokens: codex_output_tokens + token_delta.output_tokens,
+        codex_reasoning_output_tokens: codex_reasoning_output_tokens + token_delta.reasoning_output_tokens,
         codex_total_tokens: codex_total_tokens + token_delta.total_tokens,
+        codex_tool_output_bytes: codex_tool_output_bytes + tool_output_bytes,
         codex_last_reported_input_tokens: max(last_reported_input, token_delta.input_reported),
+        codex_last_reported_cached_input_tokens: next_last_reported_cached_input,
         codex_last_reported_output_tokens: max(last_reported_output, token_delta.output_reported),
+        codex_last_reported_reasoning_output_tokens: next_last_reported_reasoning_output,
         codex_last_reported_total_tokens: max(last_reported_total, token_delta.total_reported),
-        turn_count: turn_count_for_update(turn_count, running_entry.session_id, update)
+        turn_count: next_turn_count
       }),
       token_delta
     }
@@ -1634,13 +1732,19 @@ defmodule SymphonyElixir.Orchestrator do
         state.codex_totals,
         %{
           input_tokens: 0,
+          cached_input_tokens: 0,
           output_tokens: 0,
+          reasoning_output_tokens: 0,
           total_tokens: 0,
+          sessions: 0,
+          tool_output_bytes: 0,
           seconds_running: runtime_seconds
         }
       )
 
-    %{state | codex_totals: codex_totals}
+    state
+    |> Map.put(:codex_totals, codex_totals)
+    |> apply_codex_issue_runtime(running_entry, runtime_seconds)
   end
 
   defp record_session_completion_totals(state, _running_entry), do: state
@@ -1673,6 +1777,69 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp apply_codex_token_delta(state, _token_delta), do: state
 
+  defp apply_codex_issue_token_delta(
+         %{codex_issue_totals: issue_totals} = state,
+         running_entry,
+         token_delta
+       )
+       when is_map(running_entry) and is_map(token_delta) do
+    identifier = running_entry.identifier
+    current = Map.get(issue_totals, identifier, @empty_codex_totals)
+    totals = apply_token_delta(current, token_delta)
+
+    issue_totals =
+      Map.put(
+        issue_totals,
+        identifier,
+        Map.merge(totals, %{
+          issue_id: running_entry.issue.id,
+          issue_identifier: identifier,
+          issue_state: running_entry.issue.state
+        })
+      )
+
+    %{state | codex_issue_totals: issue_totals}
+  end
+
+  defp apply_codex_issue_token_delta(state, _running_entry, _token_delta), do: state
+
+  defp apply_codex_issue_runtime(
+         %{codex_issue_totals: issue_totals} = state,
+         running_entry,
+         runtime_seconds
+       )
+       when is_map(running_entry) and is_number(runtime_seconds) do
+    identifier = running_entry.identifier
+    current = Map.get(issue_totals, identifier, @empty_codex_totals)
+
+    totals =
+      apply_token_delta(current, %{
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+        total_tokens: 0,
+        sessions: 0,
+        tool_output_bytes: 0,
+        seconds_running: runtime_seconds
+      })
+
+    issue_totals =
+      Map.put(
+        issue_totals,
+        identifier,
+        Map.merge(totals, %{
+          issue_id: running_entry.issue.id,
+          issue_identifier: identifier,
+          issue_state: running_entry.issue.state
+        })
+      )
+
+    %{state | codex_issue_totals: issue_totals}
+  end
+
+  defp apply_codex_issue_runtime(state, _running_entry, _runtime_seconds), do: state
+
   defp apply_codex_rate_limits(%State{} = state, update) when is_map(update) do
     case extract_rate_limits(update) do
       %{} = rate_limits ->
@@ -1687,16 +1854,36 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp apply_token_delta(codex_totals, token_delta) do
     input_tokens = Map.get(codex_totals, :input_tokens, 0) + token_delta.input_tokens
+
+    cached_input_tokens =
+      Map.get(codex_totals, :cached_input_tokens, 0) +
+        Map.get(token_delta, :cached_input_tokens, 0)
+
     output_tokens = Map.get(codex_totals, :output_tokens, 0) + token_delta.output_tokens
+
+    reasoning_output_tokens =
+      Map.get(codex_totals, :reasoning_output_tokens, 0) +
+        Map.get(token_delta, :reasoning_output_tokens, 0)
+
     total_tokens = Map.get(codex_totals, :total_tokens, 0) + token_delta.total_tokens
+    sessions = Map.get(codex_totals, :sessions, 0) + Map.get(token_delta, :sessions, 0)
+
+    tool_output_bytes =
+      Map.get(codex_totals, :tool_output_bytes, 0) +
+        Map.get(token_delta, :tool_output_bytes, 0)
 
     seconds_running =
       Map.get(codex_totals, :seconds_running, 0) + Map.get(token_delta, :seconds_running, 0)
 
     %{
       input_tokens: max(0, input_tokens),
+      cached_input_tokens: max(0, cached_input_tokens),
+      uncached_input_tokens: max(0, input_tokens - cached_input_tokens),
       output_tokens: max(0, output_tokens),
+      reasoning_output_tokens: max(0, reasoning_output_tokens),
       total_tokens: max(0, total_tokens),
+      sessions: max(0, sessions),
+      tool_output_bytes: max(0, tool_output_bytes),
       seconds_running: max(0, seconds_running)
     }
   end
@@ -1714,9 +1901,21 @@ defmodule SymphonyElixir.Orchestrator do
       ),
       compute_token_delta(
         running_entry,
+        :cached_input,
+        usage,
+        :codex_last_reported_cached_input_tokens
+      ),
+      compute_token_delta(
+        running_entry,
         :output,
         usage,
         :codex_last_reported_output_tokens
+      ),
+      compute_token_delta(
+        running_entry,
+        :reasoning_output,
+        usage,
+        :codex_last_reported_reasoning_output_tokens
       ),
       compute_token_delta(
         running_entry,
@@ -1726,17 +1925,53 @@ defmodule SymphonyElixir.Orchestrator do
       )
     }
     |> Tuple.to_list()
-    |> then(fn [input, output, total] ->
+    |> then(fn [input, cached_input, output, reasoning_output, total] ->
       %{
         input_tokens: input.delta,
+        cached_input_tokens: cached_input.delta,
         output_tokens: output.delta,
+        reasoning_output_tokens: reasoning_output.delta,
         total_tokens: total.delta,
         input_reported: input.reported,
+        cached_input_reported: cached_input.reported,
         output_reported: output.reported,
+        reasoning_output_reported: reasoning_output.reported,
         total_reported: total.reported
       }
     end)
   end
+
+  defp extract_tool_output_bytes(update) when is_map(update) do
+    payload = update[:payload] || Map.get(update, "payload") || %{}
+    method = Map.get(payload, "method") || Map.get(payload, :method)
+    extract_tool_output_bytes(payload, method)
+  end
+
+  defp extract_tool_output_bytes(_update), do: 0
+
+  defp extract_tool_output_bytes(payload, method) when is_binary(method) do
+    if String.ends_with?(method, "/outputDelta") do
+      payload
+      |> first_value_at_paths([
+        ["params", "outputDelta"],
+        [:params, :outputDelta],
+        ["params", "delta"],
+        [:params, :delta]
+      ])
+      |> output_byte_size()
+    else
+      0
+    end
+  end
+
+  defp extract_tool_output_bytes(_payload, _method), do: 0
+
+  defp first_value_at_paths(payload, paths) do
+    Enum.find_value(paths, &map_at_path(payload, &1))
+  end
+
+  defp output_byte_size(output) when is_binary(output), do: byte_size(output)
+  defp output_byte_size(_output), do: 0
 
   defp compute_token_delta(running_entry, token_key, usage, reported_key) do
     next_total = get_token_usage(usage, token_key)
@@ -1904,22 +2139,30 @@ defmodule SymphonyElixir.Orchestrator do
   defp integer_token_map?(payload) do
     token_fields = [
       :input_tokens,
+      :cached_input_tokens,
       :output_tokens,
+      :reasoning_output_tokens,
       :total_tokens,
       :prompt_tokens,
       :completion_tokens,
       :inputTokens,
+      :cachedInputTokens,
       :outputTokens,
+      :reasoningOutputTokens,
       :totalTokens,
       :promptTokens,
       :completionTokens,
       "input_tokens",
+      "cached_input_tokens",
       "output_tokens",
+      "reasoning_output_tokens",
       "total_tokens",
       "prompt_tokens",
       "completion_tokens",
       "inputTokens",
+      "cachedInputTokens",
       "outputTokens",
+      "reasoningOutputTokens",
       "totalTokens",
       "promptTokens",
       "completionTokens"
@@ -1946,6 +2189,15 @@ defmodule SymphonyElixir.Orchestrator do
         :inputTokens
       ])
 
+  defp get_token_usage(usage, :cached_input),
+    do:
+      payload_get(usage, [
+        "cached_input_tokens",
+        :cached_input_tokens,
+        "cachedInputTokens",
+        :cachedInputTokens
+      ])
+
   defp get_token_usage(usage, :output),
     do:
       payload_get(usage, [
@@ -1959,6 +2211,15 @@ defmodule SymphonyElixir.Orchestrator do
         :outputTokens,
         "completionTokens",
         :completionTokens
+      ])
+
+  defp get_token_usage(usage, :reasoning_output),
+    do:
+      payload_get(usage, [
+        "reasoning_output_tokens",
+        :reasoning_output_tokens,
+        "reasoningOutputTokens",
+        :reasoningOutputTokens
       ])
 
   defp get_token_usage(usage, :total),

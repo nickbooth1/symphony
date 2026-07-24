@@ -173,7 +173,13 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
            "method" => "thread/tokenUsage/updated",
            "params" => %{
              "tokenUsage" => %{
-               "total" => %{"inputTokens" => 12, "outputTokens" => 4, "totalTokens" => 16}
+               "total" => %{
+                 "inputTokens" => 12,
+                 "cachedInputTokens" => 9,
+                 "outputTokens" => 4,
+                 "reasoningOutputTokens" => 2,
+                 "totalTokens" => 16
+               }
              }
            }
          },
@@ -182,22 +188,61 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        }}
     )
 
+    send(
+      pid,
+      {:codex_worker_update, issue_id,
+       %{
+         event: :notification,
+         payload: %{
+           "method" => "item/commandExecution/outputDelta",
+           "params" => %{"outputDelta" => "test output"}
+         },
+         timestamp: now
+       }}
+    )
+
     snapshot = GenServer.call(pid, :snapshot)
     assert %{running: [snapshot_entry]} = snapshot
     assert snapshot_entry.codex_app_server_pid == "4242"
     assert snapshot_entry.codex_input_tokens == 12
+    assert snapshot_entry.codex_cached_input_tokens == 9
+    assert snapshot_entry.codex_uncached_input_tokens == 3
     assert snapshot_entry.codex_output_tokens == 4
+    assert snapshot_entry.codex_reasoning_output_tokens == 2
     assert snapshot_entry.codex_total_tokens == 16
+    assert snapshot_entry.codex_tool_output_bytes == 11
     assert snapshot_entry.turn_count == 1
     assert is_integer(snapshot_entry.runtime_seconds)
+
+    assert [
+             %{
+               issue_identifier: "MT-201",
+               input_tokens: 12,
+               cached_input_tokens: 9,
+               uncached_input_tokens: 3,
+               sessions: 1,
+               tool_output_bytes: 11
+             }
+           ] = snapshot.issue_token_totals
 
     send(pid, {:DOWN, process_ref, :process, self(), :normal})
     completed_state = :sys.get_state(pid)
 
     assert completed_state.codex_totals.input_tokens == 12
+    assert completed_state.codex_totals.cached_input_tokens == 9
+    assert completed_state.codex_totals.uncached_input_tokens == 3
     assert completed_state.codex_totals.output_tokens == 4
+    assert completed_state.codex_totals.reasoning_output_tokens == 2
     assert completed_state.codex_totals.total_tokens == 16
+    assert completed_state.codex_totals.sessions == 1
+    assert completed_state.codex_totals.tool_output_bytes == 11
     assert is_integer(completed_state.codex_totals.seconds_running)
+    assert completed_state.codex_issue_totals["MT-201"].input_tokens == 12
+    assert completed_state.codex_issue_totals["MT-201"].cached_input_tokens == 9
+    assert completed_state.codex_issue_totals["MT-201"].uncached_input_tokens == 3
+    assert completed_state.codex_issue_totals["MT-201"].sessions == 1
+    assert completed_state.codex_issue_totals["MT-201"].tool_output_bytes == 11
+    assert is_integer(completed_state.codex_issue_totals["MT-201"].seconds_running)
   end
 
   test "orchestrator snapshot tracks turn completed usage when present" do

@@ -131,6 +131,9 @@ hooks:
 agent:
   max_concurrent_agents: 10
   max_turns: 20
+  max_turns_by_state:
+    review: 1
+  retry_on_normal_exit: true
 codex:
   command: codex app-server
 ---
@@ -167,6 +170,11 @@ Notes:
   by the Codex turn sandbox.
 - `agent.max_turns` caps how many back-to-back Codex turns Symphony will run in a single agent
   invocation when a turn completes normally but the issue is still in an active state. Default: `20`.
+- `agent.max_turns_by_state` optionally replaces that cap for a normalized tracker state. This is
+  useful for one-turn planning or review gates that must hand control to a fresh worker.
+- `agent.retry_on_normal_exit` defaults to `true` for the standard one-second continuation retry.
+  Set it to `false` to release the claim and suppress redispatch until the tracker's state, update
+  timestamp, branch or labels change.
 - If the Markdown body is blank, Symphony uses a default prompt template that includes the issue
   identifier, title, and body.
 - Use `hooks.after_create` to bootstrap a fresh workspace. For a Git-backed repo, you can run
@@ -201,6 +209,9 @@ codex:
   reload error until the file is fixed.
 - `server.port` or CLI `--port` enables the optional Phoenix LiveView dashboard and JSON API at
   `/`, `/api/v1/state`, `/api/v1/<issue_identifier>`, and `/api/v1/refresh`.
+- `/api/v1/state` reports aggregate and per-issue input, cached input, uncached input, output,
+  reasoning output, session, tool-output byte and runtime totals. Use the per-issue rows to compare
+  workflow changes without conflating concurrent issues.
 
 ### Linear adapter profile
 
